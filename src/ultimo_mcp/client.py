@@ -20,6 +20,72 @@ class UltimoError(ToolError):
     """Error whose message is returned to the MCP client."""
 
 
+def default_key_file() -> Path:
+    """~/.config/ultimo/apikey on every OS (on Windows: %USERPROFILE%/.config/ultimo/apikey)."""
+    return Path.home() / ".config" / "ultimo" / "apikey"
+
+
+def resolve_path(raw: str) -> Path:
+    """Expand ~, $VAR / ${VAR} and %VAR% (Windows), since MCP clients do not use a shell."""
+    return Path(os.path.expanduser(os.path.expandvars(raw.strip().strip('"'))))
+
+
+def read_key_file(path: Path) -> str:
+    """Read a key file written by any editor/shell: handles UTF-8 BOM and UTF-16
+    (Windows PowerShell 5.1 `>` / Out-File) and trailing newlines."""
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16")
+    else:
+        text = data.decode("utf-8-sig")
+    key = text.strip()
+    if not key:
+        raise UltimoError(f"API key file is empty: {path}")
+    if any(ch.isspace() for ch in key):
+        raise UltimoError(f"API key file contains whitespace, wrong content? {path}")
+    return key
+
+
+def write_key_file(path: Path, key: str) -> None:
+    """Write the key as plain UTF-8 without newline; owner-only (0600) on macOS/Linux.
+    On Windows the file inherits the ACL of the user profile folder (owner only)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write(key.strip())
+    if os.name == "posix":
+        path.chmod(0o600)
+
+
+INT_RE = re.compile(r"^(0|-?[1-9][0-9]*)$")
+
+
+def parse_defaults(raw: str) -> dict[str, Any]:
+    """ULTIMO_JOB_DEFAULTS as JSON ({"Context":128}) or as Key=Value pairs separated by
+    commas (Context=128,Status=1,Priority=03). The pair form avoids quoting problems in
+    Windows shells. In pairs, plain integers become numbers; codes with a leading zero
+    (03, 0002) stay strings."""
+    raw = raw.strip()
+    if not raw:
+        return {}
+    if raw.startswith("{"):
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise UltimoError(f"ULTIMO_JOB_DEFAULTS is not valid JSON: {exc}") from exc
+        if not isinstance(value, dict):
+            raise UltimoError("ULTIMO_JOB_DEFAULTS must be a JSON object")
+        return value
+    result: dict[str, Any] = {}
+    for part in raw.split(","):
+        key, sep, val = part.partition("=")
+        key, val = key.strip(), val.strip()
+        if not sep or not ENTITY_RE.match(key):
+            raise UltimoError(f"ULTIMO_JOB_DEFAULTS: invalid pair {part.strip()!r}, expected Key=Value")
+        result[key] = int(val) if INT_RE.match(val) else val
+    return result
+
+
 def _truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -41,22 +107,17 @@ class Config:
             raise UltimoError("ULTIMO_BASE_URL must be set to https://<customer>.ultimo.net")
 
         key = os.environ.get("ULTIMO_API_KEY", "").strip()
-        key_file = os.environ.get("ULTIMO_API_KEY_FILE", "").strip()
-        if not key and key_file:
-            path = Path(key_file).expanduser()
-            if not path.is_file():
-                raise UltimoError(f"ULTIMO_API_KEY_FILE not found: {path}")
-            key = path.read_text().strip()
         if not key:
-            raise UltimoError("Set ULTIMO_API_KEY_FILE (preferred) or ULTIMO_API_KEY")
+            raw_path = os.environ.get("ULTIMO_API_KEY_FILE", "").strip()
+            path = resolve_path(raw_path) if raw_path else default_key_file()
+            if not path.is_file():
+                raise UltimoError(
+                    f"API key file not found: {path}. Run `ultimo-mcp --store-key` "
+                    "or set ULTIMO_API_KEY_FILE / ULTIMO_API_KEY"
+                )
+            key = read_key_file(path)
 
-        defaults_raw = os.environ.get("ULTIMO_JOB_DEFAULTS", "").strip()
-        try:
-            job_defaults = json.loads(defaults_raw) if defaults_raw else {}
-        except json.JSONDecodeError as exc:
-            raise UltimoError(f"ULTIMO_JOB_DEFAULTS is not valid JSON: {exc}") from exc
-        if not isinstance(job_defaults, dict):
-            raise UltimoError("ULTIMO_JOB_DEFAULTS must be a JSON object")
+        job_defaults = parse_defaults(os.environ.get("ULTIMO_JOB_DEFAULTS", ""))
 
         return cls(
             base_url=base_url,

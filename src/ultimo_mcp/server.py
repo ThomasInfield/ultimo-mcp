@@ -10,7 +10,15 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from ultimo_mcp.client import Config, UltimoClient, UltimoError
+from ultimo_mcp.client import (
+    Config,
+    UltimoClient,
+    UltimoError,
+    default_key_file,
+    read_key_file,
+    resolve_path,
+    write_key_file,
+)
 
 mcp = MCPServer(
     "ultimo",
@@ -192,9 +200,39 @@ def self_test() -> int:
     return 0 if info["reachable"] is True else 1
 
 
+def store_key(key_file: str | None) -> int:
+    """Ask for the API key secret (hidden input) and store it in the key file."""
+    import getpass
+
+    path = resolve_path(key_file) if key_file else default_key_file()
+    key = getpass.getpass(f"Ultimo API key secret (input hidden, stored in {path}): ").strip()
+    if not key:
+        print("No key entered, nothing stored.", file=sys.stderr)
+        return 1
+    if any(ch.isspace() for ch in key):
+        print("Key contains whitespace, nothing stored. Check what you pasted.", file=sys.stderr)
+        return 1
+    write_key_file(path, key)
+    read_key_file(path)
+    print(f"Stored {len(key)} characters in {path}")
+    return 0
+
+
 def main() -> None:
+    import argparse
+    from importlib.metadata import version
+
+    ap = argparse.ArgumentParser(prog="ultimo-mcp", description="MCP server for the Ultimo REST API (stdio).")
+    ap.add_argument("--self-test", action="store_true", help="check config and connectivity, then exit")
+    ap.add_argument("--store-key", action="store_true", help="prompt for the API key and store it in the key file")
+    ap.add_argument("--key-file", help=f"key file for --store-key (default {default_key_file()})")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {version('ultimo-mcp')}")
+    args = ap.parse_args()
+
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    if "--self-test" in sys.argv[1:]:
+    if args.store_key:
+        sys.exit(store_key(args.key_file))
+    if args.self_test:
         sys.exit(self_test())
     mcp.run()
 
